@@ -1,0 +1,44 @@
+{
+  "name": "dsh-plugin-knowledge-graph",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: a read_graph tool backed by a codebase knowledge graph (CONTAINS / EXPORTS / IMPORTS / IMPORTS_SYMBOL).",
+  "type": "module",
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "typescript": "^5.6.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "knowledge-graph",
+    "code-graph",
+    "read-graph"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Luke-Yong/dsh-plugin-knowledge-graph.git"
+  },
+  "license": "MIT"
+}

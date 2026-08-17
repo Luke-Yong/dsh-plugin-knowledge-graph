@@ -22,7 +22,7 @@ The plugin follows DeepSeek Harness's "everything is a plugin" model: a single t
 
 - Exports `name` (`knowledge-graph`), `inject` (`['tools']`), and `apply`.
 - `apply(ctx)` registers the `read_graph` tool.
-- Maintains a per-root `graphCache` (`Map<string, KnowledgeGraph>`) so each workspace root is built once per plugin lifetime.
+- Maintains a per-root `graphCache` (`Map<string, { graph, fingerprint }>`) keyed by resolved root. Each query recomputes a lightweight tree fingerprint and rebuilds the graph only when the tree changes.
 - The tool's `execute` resolves the root, builds/retrieves the graph, runs the query, and returns a string. It checks `exec.signal.aborted` before and after work.
 
 ### `src/knowledgeGraph.ts` — builder
@@ -30,12 +30,12 @@ The plugin follows DeepSeek Harness's "everything is a plugin" model: a single t
 Builds the graph from the filesystem:
 
 1. **Walk** (`walkDir`) the workspace recursively, creating `dir` and `file` nodes and `CONTAINS` edges. Applies ignore rules for dependency directories, build output, secrets, and non-code files.
-2. **Parse imports** (`parseImports`, `extractImports`, `resolveImportTarget`) for importable source files, producing `IMPORTS` edges.
-3. **Parse exports** (`parseExports`) for TS/JS files using the TypeScript compiler API, creating `symbol` nodes and `EXPORTS` edges.
-4. **Match symbol imports** (`extractNamedImports`) — when an import name matches a target file's exported symbol, emit a precise `IMPORTS_SYMBOL` edge.
+2. **Parse exports** (`parseExports` → `parseTsExports` / `parsePythonExports`) for TypeScript/JavaScript and Python files, creating `symbol` nodes and `EXPORTS` edges.
+3. **Parse imports** (`extractImports` → `extractPythonImports` / `extractJsImports`, `resolveImportTarget`, `classifyImport`) for importable source files, producing `IMPORTS` edges, precise `IMPORTS_SYMBOL` edges (when an imported name matches a target file's exported symbol), and `NamedImport` records tagged `local` / `stdlib` / `third-party`.
 
 Also provides:
 
+- `computeWorkspaceFingerprint` — returns a lightweight tree fingerprint (file count + latest mtime) used for cache invalidation.
 - `serializeGraph` — emits the compact `.kg` format (edge-list derivative).
 - `visualizeGraph` — renders a human-readable nested tree with per-file export/import annotations.
 
@@ -46,7 +46,16 @@ Also provides:
 1. Builds a lightweight `IndexedNode` map from the graph.
 2. Builds O(1) indexes: forward/backward edge indexes, a cached path resolver, a lowercased file-path index, and a symbol-name index.
 3. Parses the query into `query_type` and `target`.
-4. Dispatches to the appropriate handler (`structure`, `exports`, `imports_of`, `exporters_of`, `dependents`) and returns a human-readable string.
+4. Dispatches to the appropriate handler (`structure`, `exports`, `imports_of`, `exporters_of`, `dependents`, `unused_imports`) and returns a human-readable string.
+
+## Language support
+
+| Language | Symbol (export) parsing | Import parsing | Import classification |
+| --- | --- | --- | --- |
+| TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) | Yes — TypeScript compiler API | Yes — named / default / namespace / `require` / dynamic | `local` / `stdlib` (Node builtins) / `third-party` |
+| Python (`.py`, `.pyi`, `.pyx`) | Yes — regex: `def` / `class` / module-level bindings | Yes — `import`, `from … import` | `local` / `stdlib` (Python stdlib) / `third-party` |
+
+Extensions listed in `IMPORTABLE_EXTS` beyond the two rows above (Rust, Go, Java/Kotlin, C#, Ruby, PHP, Swift, Scala, Dart, Vue/Svelte) are walked into the tree as file nodes but do not yet have a dedicated import/export parser.
 
 ## Data model
 
@@ -74,10 +83,13 @@ interface KnowledgeGraph {
   rootAbsPath: string
   nodes: Map<string, KGNode>
   edges: KGEdge[]
+  imports: NamedImport[]  // named imports (local + external) per file, with classification
 }
 ```
 
 Node and edge IDs are assigned sequentially (`n0`, `n1`, … / `e0`, `e1`, …) via module-level sequences reset at the start of each build.
+
+Each parsed import is recorded in `imports` as a `NamedImport` (`fromId`, `module`, `names`, `classification`, `targetFileId`, `targetNames`, `unused`). `classification` is `local` | `stdlib` | `third-party`; `unused` lists imported names never referenced outside import statements.
 
 ## Serialization format (`.kg`)
 
@@ -92,8 +104,8 @@ e<id>|<from_id>|<to_id>|<type>
 
 ## Caching and lifecycle
 
-- The graph is cached per resolved root (`path.resolve(root)`) for the lifetime of the plugin.
-- There is no invalidation — a workspace root is built once. Restart the plugin/harness to rebuild.
+- The graph is cached per resolved root (`path.resolve(root)`).
+- On each query, `computeWorkspaceFingerprint` recomputes a lightweight tree fingerprint (file count + latest mtime); when it changes, the graph is rebuilt. Edits, additions, and deletions are reflected without restarting the harness.
 
 ## Extension points
 

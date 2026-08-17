@@ -364,6 +364,29 @@ export function buildKnowledgeGraph(workspacePath: string): KnowledgeGraph {
   return { rootAbsPath: absRoot, nodes, edges, imports };
 }
 
+/** Lightweight tree fingerprint (file count + latest mtime) for cache invalidation. */
+export function computeWorkspaceFingerprint(workspacePath: string): string {
+  let count = 0;
+  let latestMs = 0;
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.isDirectory() && isIgnoredDir(entry.name)) continue;
+      if (!entry.isDirectory() && isIgnoredFile(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else {
+        count++;
+        try { latestMs = Math.max(latestMs, fs.statSync(abs).mtimeMs); } catch { /* ignore */ }
+      }
+    }
+  };
+  walk(path.resolve(workspacePath));
+  return `${count}:${Math.floor(latestMs)}`;
+}
+
 function walkDir(
   dirPath: string,
   parentId: string,
@@ -444,6 +467,8 @@ function parseImportNames(text: string): ImportName[] {
 function extractPythonImports(content: string): ParsedImport[] {
   const results: ParsedImport[] = [];
   for (const raw of content.split(/\r?\n/)) {
+    // Only module-level (column 0) imports; skip indented imports inside functions/classes.
+    if (!raw || /^[ \t]/.test(raw)) continue;
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
 
@@ -514,12 +539,25 @@ function escapeRegExp(s: string): string {
 function isNameUsed(content: string, name: string): boolean {
   if (!name) return true;
   const identRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`);
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
+  let inString = false;
+  for (let raw of content.split(/\r?\n/)) {
+    // Strip trailing inline comments (best-effort).
+    const hashIdx = raw.indexOf("#");
+    if (hashIdx >= 0) raw = raw.slice(0, hashIdx);
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // Skip docstrings / multi-line strings (triple-quoted).
+    const triples = (raw.match(/"""/g) || []).length + (raw.match(/'''/g) || []).length;
+    if (inString) {
+      if (triples % 2 === 1) inString = false;
+      continue;
+    }
+    if (triples % 2 === 1) { inString = true; continue; }
+
     // The import statement itself is not a usage.
     if (/^(?:import\b|from\b|export\b)/.test(trimmed)) continue;
-    if (identRe.test(line)) return true;
+    if (identRe.test(raw)) return true;
   }
   return false;
 }
@@ -533,11 +571,22 @@ function resolveImportTarget(
   const fromDir = path.dirname(fromFile);
   const candidates: string[] = [];
   const ext = path.extname(fromFile);
+  const isPython = ext === ".py" || ext === ".pyi" || ext === ".pyx";
 
   if (importPath.startsWith(".")) {
-    // Relative import
-    const resolved = path.resolve(fromDir, importPath);
-    candidates.push(resolved);
+    if (isPython) {
+      // Python relative import: leading dots = package levels, remainder = module.
+      let rest = importPath;
+      let levels = 0;
+      while (rest.startsWith(".")) { rest = rest.slice(1); levels++; }
+      if (rest) {
+        const up = "../".repeat(levels - 1);
+        candidates.push(path.resolve(fromDir, up, rest));
+      }
+      // `from . import x` / `from .. import x` → package-level, no single file target.
+    } else {
+      candidates.push(path.resolve(fromDir, importPath));
+    }
   } else if (importPath.startsWith("/")) {
     candidates.push(importPath);
   } else if (importPath.startsWith("@/")) {
@@ -701,6 +750,7 @@ function parsePythonExports(fileNode: KGNode): ExportResult {
 }
 
 function addPySymbol(result: ExportResult, fileNode: KGNode, seen: Set<string>, name: string, kind: string): void {
+  if (name.startsWith("_")) return; // skip private/dunder names
   if (seen.has(name)) return;
   seen.add(name);
   addSymbol(result, fileNode, name, kind);

@@ -302,6 +302,39 @@ export function buildKnowledgeGraph(workspacePath) {
     }
     return { rootAbsPath: absRoot, nodes, edges, imports };
 }
+/** Lightweight tree fingerprint (file count + latest mtime) for cache invalidation. */
+export function computeWorkspaceFingerprint(workspacePath) {
+    let count = 0;
+    let latestMs = 0;
+    const walk = (dir) => {
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (entry.isDirectory() && isIgnoredDir(entry.name))
+                continue;
+            if (!entry.isDirectory() && isIgnoredFile(entry.name))
+                continue;
+            const abs = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(abs);
+            }
+            else {
+                count++;
+                try {
+                    latestMs = Math.max(latestMs, fs.statSync(abs).mtimeMs);
+                }
+                catch { /* ignore */ }
+            }
+        }
+    };
+    walk(path.resolve(workspacePath));
+    return `${count}:${Math.floor(latestMs)}`;
+}
 function walkDir(dirPath, parentId, nodes, edges, fileNodes) {
     let entries;
     try {
@@ -369,6 +402,9 @@ function parseImportNames(text) {
 function extractPythonImports(content) {
     const results = [];
     for (const raw of content.split(/\r?\n/)) {
+        // Only module-level (column 0) imports; skip indented imports inside functions/classes.
+        if (!raw || /^[ \t]/.test(raw))
+            continue;
         const line = raw.trim();
         if (!line || line.startsWith("#"))
             continue;
@@ -437,14 +473,30 @@ function isNameUsed(content, name) {
     if (!name)
         return true;
     const identRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`);
-    for (const line of content.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#"))
+    let inString = false;
+    for (let raw of content.split(/\r?\n/)) {
+        // Strip trailing inline comments (best-effort).
+        const hashIdx = raw.indexOf("#");
+        if (hashIdx >= 0)
+            raw = raw.slice(0, hashIdx);
+        const trimmed = raw.trim();
+        if (!trimmed)
             continue;
+        // Skip docstrings / multi-line strings (triple-quoted).
+        const triples = (raw.match(/"""/g) || []).length + (raw.match(/'''/g) || []).length;
+        if (inString) {
+            if (triples % 2 === 1)
+                inString = false;
+            continue;
+        }
+        if (triples % 2 === 1) {
+            inString = true;
+            continue;
+        }
         // The import statement itself is not a usage.
         if (/^(?:import\b|from\b|export\b)/.test(trimmed))
             continue;
-        if (identRe.test(line))
+        if (identRe.test(raw))
             return true;
     }
     return false;
@@ -454,10 +506,25 @@ function resolveImportTarget(importPath, fromFile, nodes) {
     const fromDir = path.dirname(fromFile);
     const candidates = [];
     const ext = path.extname(fromFile);
+    const isPython = ext === ".py" || ext === ".pyi" || ext === ".pyx";
     if (importPath.startsWith(".")) {
-        // Relative import
-        const resolved = path.resolve(fromDir, importPath);
-        candidates.push(resolved);
+        if (isPython) {
+            // Python relative import: leading dots = package levels, remainder = module.
+            let rest = importPath;
+            let levels = 0;
+            while (rest.startsWith(".")) {
+                rest = rest.slice(1);
+                levels++;
+            }
+            if (rest) {
+                const up = "../".repeat(levels - 1);
+                candidates.push(path.resolve(fromDir, up, rest));
+            }
+            // `from . import x` / `from .. import x` → package-level, no single file target.
+        }
+        else {
+            candidates.push(path.resolve(fromDir, importPath));
+        }
     }
     else if (importPath.startsWith("/")) {
         candidates.push(importPath);
@@ -619,6 +686,8 @@ function parsePythonExports(fileNode) {
     return result;
 }
 function addPySymbol(result, fileNode, seen, name, kind) {
+    if (name.startsWith("_"))
+        return; // skip private/dunder names
     if (seen.has(name))
         return;
     seen.add(name);

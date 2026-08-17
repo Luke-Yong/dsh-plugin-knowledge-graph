@@ -7,22 +7,22 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import path from 'node:path'
-import { buildKnowledgeGraph, type KnowledgeGraph } from './knowledgeGraph.js'
+import { buildKnowledgeGraph, computeWorkspaceFingerprint, type KnowledgeGraph } from './knowledgeGraph.js'
 import { runGraphQuery } from './query.js'
 
 export const name = 'knowledge-graph'
 export const inject = ['tools']
 
-// One graph per resolved workspace root, cached for the plugin lifetime.
-const graphCache = new Map<string, KnowledgeGraph>()
+// One graph per resolved workspace root, invalidated when the tree changes.
+const graphCache = new Map<string, { graph: KnowledgeGraph; fingerprint: string }>()
 
 function getGraph(root: string): KnowledgeGraph {
   const abs = path.resolve(root)
-  let graph = graphCache.get(abs)
-  if (!graph) {
-    graph = buildKnowledgeGraph(abs)
-    graphCache.set(abs, graph)
-  }
+  const fingerprint = computeWorkspaceFingerprint(abs)
+  const cached = graphCache.get(abs)
+  if (cached && cached.fingerprint === fingerprint) return cached.graph
+  const graph = buildKnowledgeGraph(abs)
+  graphCache.set(abs, { graph, fingerprint })
   return graph
 }
 

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-08-17
+
+### Added
+
+- Graph cache invalidation: the per-root graph is now rebuilt when the workspace tree changes (file-count + latest-mtime fingerprint), so source edits are reflected without restarting the harness.
+
+### Fixed
+
+- Python imports are now only parsed at module level (column 0); indented imports inside functions/classes no longer produce duplicate `IMPORTS`/`IMPORTS_SYMBOL` edges.
+- Python private/dunder module-level names (leading `_`) are no longer exported as symbols.
+- Python relative imports (`from .mod import y`) now resolve to the correct local file instead of a literal `.mod` path.
+- `unused_imports` no longer counts names that appear only in comments or docstrings as used.
+
 ## [0.2.0] - 2026-08-17
 
 ### Added

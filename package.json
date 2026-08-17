@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-knowledge-graph",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DeepSeek Harness plugin: a read_graph tool backed by a codebase knowledge graph (CONTAINS / EXPORTS / IMPORTS / IMPORTS_SYMBOL).",
   "type": "module",
   "main": "dist/index.js",

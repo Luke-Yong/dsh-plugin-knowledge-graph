@@ -171,6 +171,53 @@ function isIgnoredFile(name) {
 function shouldParseImports(ext) {
     return IMPORTABLE_EXTS.has("." + ext);
 }
+// ── Import classification ──
+/** Python standard-library top-level modules (first dotted segment). */
+const PY_STDLIB_MODULES = new Set([
+    "abc", "argparse", "ast", "asyncio", "base64", "bisect", "builtins",
+    "calendar", "cmath", "collections", "concurrent", "configparser", "contextlib",
+    "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib",
+    "enum", "functools", "gc", "glob", "gzip", "hashlib", "heapq", "hmac",
+    "html", "http", "importlib", "inspect", "io", "itertools", "json", "keyword",
+    "linecache", "locale", "logging", "lzma", "marshal", "math", "mimetypes",
+    "multiprocessing", "operator", "os", "pathlib", "pickle", "platform", "pprint",
+    "profile", "pstats", "queue", "random", "re", "readline", "resource", "runpy",
+    "secrets", "shlex", "shutil", "signal", "site", "socket", "sqlite3", "ssl",
+    "stat", "statistics", "string", "struct", "subprocess", "sys", "sysconfig",
+    "tempfile", "textwrap", "threading", "time", "timeit", "tkinter", "token",
+    "tokenize", "traceback", "tracemalloc", "types", "typing", "unicodedata",
+    "unittest", "urllib", "uuid", "venv", "warnings", "weakref", "xml", "zipfile",
+    "zipimport", "zlib", "zoneinfo",
+]);
+/** Node.js built-in modules. */
+const NODE_BUILTIN_MODULES = new Set([
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
+    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os",
+    "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl",
+    "stream", "string_decoder", "timers", "tls", "trace_events", "tty", "url",
+    "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+]);
+/** Classify an import target as local, stdlib, or third-party. */
+function classifyImport(module, fromFile, resolved) {
+    if (module.startsWith(".") || module.startsWith("/") || module.startsWith("@/"))
+        return "local";
+    const ext = path.extname(fromFile).toLowerCase();
+    const top = module.split(/[./]/)[0];
+    if (ext === ".py" || ext === ".pyi" || ext === ".pyx") {
+        if (PY_STDLIB_MODULES.has(top))
+            return "stdlib";
+    }
+    else {
+        if (module.startsWith("node:"))
+            return "stdlib";
+        if (NODE_BUILTIN_MODULES.has(top))
+            return "stdlib";
+    }
+    if (resolved)
+        return "local";
+    return "third-party";
+}
 // ── Builder ──
 let nodeSeq = 0;
 let edgeSeq = 0;
@@ -192,27 +239,23 @@ export function buildKnowledgeGraph(workspacePath) {
     // Recursively walk filesystem
     const fileNodes = [];
     walkDir(absRoot, rootId, nodes, edges, fileNodes);
-    // Parse imports for all source files
+    // Parse exports first → symbol nodes + EXPORTS edges, indexed for import matching.
+    const symbolIds = new Map(); // fileId → (name → symbolId)
     for (const fileNode of fileNodes) {
-        const importEdges = parseImports(fileNode, nodes);
-        edges.push(...importEdges);
-    }
-    // Parse exports for TS/JS files → create symbol nodes + EXPORTS edges
-    const exportMap = new Map(); // fileId → info
-    for (const fileNode of fileNodes) {
-        const result = parseExports(fileNode, nodes);
+        const result = parseExports(fileNode);
         for (const symNode of result.nodes) {
             nodes.set(symNode.id, symNode);
-            let entry = exportMap.get(fileNode.id);
-            if (!entry) {
-                entry = { node: fileNode, names: new Set() };
-                exportMap.set(fileNode.id, entry);
+            let byName = symbolIds.get(fileNode.id);
+            if (!byName) {
+                byName = new Map();
+                symbolIds.set(fileNode.id, byName);
             }
-            entry.names.add(symNode.name);
+            byName.set(symNode.name, symNode.id);
         }
         edges.push(...result.edges);
     }
-    // Match imports to specific exported symbols → IMPORTS_SYMBOL edges
+    // Parse imports → IMPORTS (file-level), IMPORTS_SYMBOL (precise), and named-import records.
+    const imports = [];
     for (const fileNode of fileNodes) {
         if (!shouldParseImports(fileNode.ext))
             continue;
@@ -223,35 +266,41 @@ export function buildKnowledgeGraph(workspacePath) {
         catch {
             continue;
         }
-        const namedImports = extractNamedImports(content, "." + fileNode.ext);
-        for (const { importPath, names } of namedImports) {
-            const target = resolveImportTarget(importPath, fileNode.absPath, nodes);
-            if (!target)
-                continue;
-            const targetExports = exportMap.get(target.id);
-            if (!targetExports)
-                continue;
-            for (const name of names) {
-                if (targetExports.names.has(name)) {
-                    // Find the symbol node
-                    for (const edge of edges) {
-                        if (edge.type === "EXPORTS" && edge.fromId === target.id) {
-                            const sym = nodes.get(edge.toId);
-                            if (sym && sym.name === name) {
-                                edges.push({
-                                    id: nextEdgeId(),
-                                    fromId: fileNode.id,
-                                    toId: sym.id,
-                                    type: "IMPORTS_SYMBOL",
-                                });
-                            }
+        const parsed = extractImports(content, "." + fileNode.ext);
+        for (const imp of parsed) {
+            const target = resolveImportTarget(imp.module, fileNode.absPath, nodes);
+            const classification = classifyImport(imp.module, fileNode.absPath, target !== null);
+            let targetFileId = null;
+            const targetNames = [];
+            if (target && target.type === "file") {
+                targetFileId = target.id;
+                edges.push({ id: nextEdgeId(), fromId: fileNode.id, toId: target.id, type: "IMPORTS" });
+                const byName = symbolIds.get(target.id);
+                if (byName) {
+                    for (const name of imp.names) {
+                        const symId = byName.get(name.imported);
+                        if (symId) {
+                            edges.push({ id: nextEdgeId(), fromId: fileNode.id, toId: symId, type: "IMPORTS_SYMBOL" });
+                            targetNames.push(name.local);
                         }
                     }
                 }
             }
+            const unused = imp.names
+                .filter((name) => !isNameUsed(content, name.local))
+                .map((name) => name.local);
+            imports.push({
+                fromId: fileNode.id,
+                module: imp.module,
+                names: imp.names,
+                classification,
+                targetFileId,
+                targetNames,
+                unused,
+            });
         }
     }
-    return { rootAbsPath: absRoot, nodes, edges };
+    return { rootAbsPath: absRoot, nodes, edges, imports };
 }
 function walkDir(dirPath, parentId, nodes, edges, fileNodes) {
     let entries;
@@ -291,61 +340,114 @@ function walkDir(dirPath, parentId, nodes, edges, fileNodes) {
         }
     }
 }
-// ── Import Parser ──
-function parseImports(fileNode, nodes) {
-    if (!shouldParseImports(fileNode.ext))
-        return [];
-    let content;
-    try {
-        content = fs.readFileSync(fileNode.absPath, "utf-8");
-    }
-    catch {
-        return [];
-    }
-    const edges = [];
-    const imports = extractImports(content, "." + fileNode.ext);
-    for (const imp of imports) {
-        const target = resolveImportTarget(imp, fileNode.absPath, nodes);
-        if (target) {
-            edges.push({
-                id: nextEdgeId(),
-                fromId: fileNode.id,
-                toId: target.id,
-                type: "IMPORTS",
-            });
-        }
-    }
-    return edges;
-}
-/** Extract import paths from source content. */
+/** Extract named imports (module + names) from source content. */
 function extractImports(content, ext) {
-    const results = [];
-    if (ext === ".py") {
-        // Python: import foo, from foo import bar, from .foo import bar
-        const pyRe = /^(?:from\s+(\S+)\s+import|import\s+(\S+))/gm;
-        let m;
-        while ((m = pyRe.exec(content)) !== null) {
-            const pkg = (m[1] || m[2]).trim();
-            if (pkg && !pkg.startsWith("."))
-                results.push(pkg);
-        }
+    if (ext === ".py" || ext === ".pyi" || ext === ".pyx") {
+        return extractPythonImports(content);
     }
-    else {
-        // JS/TS: import ... from '...', require('...'), import('...')
-        const jsRe = /(?:import\s+(?:[\s\S]*?\s+from\s+)?['"]|require\s*\(\s*['"]|import\s*\(\s*['"])([^'"]+)['"]/g;
-        let m;
-        while ((m = jsRe.exec(content)) !== null) {
-            const imp = m[1].trim();
-            // Only resolve relative imports or project-local paths
-            if (imp.startsWith(".") || imp.startsWith("/") || !imp.includes("/")) {
-                results.push(imp);
-            }
-            else if (imp.startsWith("@/")) {
-                results.push(imp);
+    return extractJsImports(content);
+}
+function stripInlineComment(text) {
+    const idx = text.indexOf("#");
+    return (idx >= 0 ? text.slice(0, idx) : text).trim();
+}
+function parseImportNames(text) {
+    const names = [];
+    for (const part of text.split(",")) {
+        const p = part.trim();
+        if (!p)
+            continue;
+        const asMatch = p.match(/^([\w.]+)\s+as\s+(\w+)$/);
+        if (asMatch)
+            names.push({ imported: asMatch[1], local: asMatch[2] });
+        else
+            names.push({ imported: p, local: p });
+    }
+    return names;
+}
+/** Python: `import a, b as c` and `from X import a, b as c`. */
+function extractPythonImports(content) {
+    const results = [];
+    for (const raw of content.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#"))
+            continue;
+        let m = line.match(/^from\s+([\.\w]+)\s+import\s+(.+)$/);
+        if (m) {
+            const names = parseImportNames(stripInlineComment(m[2]));
+            if (names.length > 0)
+                results.push({ module: m[1], names });
+            continue;
+        }
+        m = line.match(/^import\s+(.+)$/);
+        if (m) {
+            // `import os, json` → one record per top-level module.
+            for (const name of parseImportNames(stripInlineComment(m[1]))) {
+                results.push({ module: name.imported, names: [name] });
             }
         }
     }
     return results;
+}
+/** JS/TS: named, default, namespace, and bare/dynamic imports. */
+function extractJsImports(content) {
+    const results = [];
+    let m;
+    // import { a, b as c } from 'mod'
+    const namedRe = /import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g;
+    while ((m = namedRe.exec(content)) !== null) {
+        const names = [];
+        for (const part of m[1].split(",")) {
+            const p = part.trim();
+            if (!p)
+                continue;
+            const asMatch = p.match(/^([\w$]+)\s+as\s+([\w$]+)$/);
+            if (asMatch)
+                names.push({ imported: asMatch[1], local: asMatch[2] });
+            else
+                names.push({ imported: p, local: p });
+        }
+        if (names.length > 0)
+            results.push({ module: m[2].trim(), names });
+    }
+    // import Default from 'mod' (also `import Default, { x } from 'mod'`)
+    const defaultRe = /import\s+([A-Za-z_$][\w$]*)\s*,?\s*(?:\{[^}]*\})?\s*from\s*['"]([^'"]+)['"]/g;
+    while ((m = defaultRe.exec(content)) !== null) {
+        results.push({ module: m[2].trim(), names: [{ imported: "default", local: m[1] }] });
+    }
+    // import * as ns from 'mod'
+    const nsRe = /import\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s*from\s*['"]([^'"]+)['"]/g;
+    while ((m = nsRe.exec(content)) !== null) {
+        results.push({ module: m[2].trim(), names: [{ imported: "*", local: m[1] }] });
+    }
+    // require('mod') / import('mod') / side-effect import 'mod'
+    const bareRe = /(?:require\s*\(\s*['"]([^'"]+)['"]\s*\)|import\s*\(\s*['"]([^'"]+)['"]\s*\)|import\s*['"]([^'"]+)['"])/g;
+    while ((m = bareRe.exec(content)) !== null) {
+        const mod = m[1] || m[2] || m[3];
+        if (mod)
+            results.push({ module: mod.trim(), names: [] });
+    }
+    return results;
+}
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+/** True if `name` appears as an identifier outside import/from statements. */
+function isNameUsed(content, name) {
+    if (!name)
+        return true;
+    const identRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`);
+    for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#"))
+            continue;
+        // The import statement itself is not a usage.
+        if (/^(?:import\b|from\b|export\b)/.test(trimmed))
+            continue;
+        if (identRe.test(line))
+            return true;
+    }
+    return false;
 }
 /** Resolve an import path to a node in the graph. */
 function resolveImportTarget(importPath, fromFile, nodes) {
@@ -390,11 +492,18 @@ function resolveImportTarget(importPath, fromFile, nodes) {
     }
     return null;
 }
-/** Parse exports from a TS/JS file using the TypeScript compiler API. */
-function parseExports(fileNode, _nodes) {
+/** Parse exported symbols from a supported source file into symbol nodes + EXPORTS edges. */
+function parseExports(fileNode) {
     const ext = "." + fileNode.ext;
-    if (!TS_PARSEABLE_EXTS.has(ext))
-        return { nodes: [], edges: [] };
+    if (TS_PARSEABLE_EXTS.has(ext))
+        return parseTsExports(fileNode);
+    if (PY_PARSEABLE_EXTS.has(ext))
+        return parsePythonExports(fileNode);
+    return { nodes: [], edges: [] };
+}
+/** Parse exports from a TS/JS file using the TypeScript compiler API. */
+function parseTsExports(fileNode) {
+    const ext = "." + fileNode.ext;
     let content;
     try {
         content = fs.readFileSync(fileNode.absPath, "utf-8");
@@ -453,6 +562,11 @@ function parseExports(fileNode, _nodes) {
     return result;
 }
 const TS_PARSEABLE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
+const PY_PARSEABLE_EXTS = new Set([".py", ".pyi", ".pyx"]);
+/** Whether a file extension has an export parser. */
+export function canParseExports(ext) {
+    return TS_PARSEABLE_EXTS.has("." + ext) || PY_PARSEABLE_EXTS.has("." + ext);
+}
 function addSymbol(result, fileNode, name, kind) {
     const id = nextNodeId();
     result.nodes.push({
@@ -462,21 +576,53 @@ function addSymbol(result, fileNode, name, kind) {
         id: nextEdgeId(), fromId: fileNode.id, toId: id, type: "EXPORTS",
     });
 }
-/** Extract named imports with their imported names and source path. */
-function extractNamedImports(content, _ext) {
-    const results = [];
-    // import { foo, bar } from './module'
-    const namedRe = /import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g;
-    let m;
-    while ((m = namedRe.exec(content)) !== null) {
-        const names = m[1].split(",").map((s) => {
-            // Handle "foo as bar" → extract "foo"
-            const asIdx = s.indexOf(" as ");
-            return (asIdx >= 0 ? s.slice(0, asIdx) : s).trim();
-        }).filter(Boolean);
-        results.push({ importPath: m[2].trim(), names });
+/** Parse Python exports: module-level `def`, `class`, and `name = value` bindings. */
+function parsePythonExports(fileNode) {
+    let content;
+    try {
+        content = fs.readFileSync(fileNode.absPath, "utf-8");
     }
-    return results;
+    catch {
+        return { nodes: [], edges: [] };
+    }
+    const result = { nodes: [], edges: [] };
+    const seen = new Set();
+    for (const line of content.split(/\r?\n/)) {
+        // Only module-level (column 0) definitions; skip indented blocks, comments, decorators.
+        if (!line || /^[ \t]/.test(line))
+            continue;
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("@"))
+            continue;
+        let m;
+        m = line.match(/^(?:async\s+)?def\s+(\w+)\s*\(/);
+        if (m) {
+            addPySymbol(result, fileNode, seen, m[1], "function");
+            continue;
+        }
+        m = line.match(/^class\s+(\w+)\b/);
+        if (m) {
+            addPySymbol(result, fileNode, seen, m[1], "class");
+            continue;
+        }
+        // Annotated module-level binding: name: Type = value
+        m = line.match(/^([A-Za-z_]\w*)\s*:\s*[^=\n]+=/);
+        if (m) {
+            addPySymbol(result, fileNode, seen, m[1], "const");
+            continue;
+        }
+        // Plain module-level binding: name = value
+        m = line.match(/^([A-Za-z_]\w*)\s*=/);
+        if (m)
+            addPySymbol(result, fileNode, seen, m[1], "const");
+    }
+    return result;
+}
+function addPySymbol(result, fileNode, seen, name, kind) {
+    if (seen.has(name))
+        return;
+    seen.add(name);
+    addSymbol(result, fileNode, name, kind);
 }
 // ── Serialization ──
 /** Serialize the knowledge graph to .kg format (compact edge list derivative). */

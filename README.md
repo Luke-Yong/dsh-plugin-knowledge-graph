@@ -12,9 +12,12 @@ Given a workspace root, the plugin builds an in-memory graph and answers queries
 
 - `structure` — print the full directory tree
 - `exports <file>` — list every symbol exported by a file
-- `imports_of <file>` — list symbols a file imports (with their source files)
+- `imports_of <file>` — list symbols a file imports (with their source files; stdlib/third-party imports are tagged)
 - `exporters_of <symbol>` — find which files export a symbol
 - `dependents <file>` — find which files import from a file
+- `unused_imports <file>` — list imports never referenced in the file
+
+Symbols are parsed from TypeScript/JavaScript (via the TypeScript compiler API) and Python (module-level `def`, `class`, and `name = value` bindings).
 
 ## Graph model
 
@@ -56,6 +59,8 @@ The plugin registers a single tool, `read_graph`, on `ctx.tools`. Its parameters
 | `query` | string | yes | Query string in `<query_type> <target>` form |
 | `root` | string | no | Absolute workspace root to graph. Defaults to `process.cwd()` |
 
+> **Root hygiene:** the `root` default (`process.cwd()`) may be a parent directory containing several independent projects. Always pass an explicit `root` pointing at the single workspace you are working in, so `structure` doesn't descend into sibling trees.
+
 Example queries:
 
 ```
@@ -63,6 +68,7 @@ exports src/index.ts
 exporters_of buildKnowledgeGraph
 imports_of src/query.ts
 dependents src/knowledgeGraph.ts
+unused_imports app.py
 structure
 ```
 

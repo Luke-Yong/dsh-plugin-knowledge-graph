@@ -1,6 +1,7 @@
 // ── Knowledge Graph Query ──
 // Adapted from H (server/agent.ts runGraphQuery). Runs structural/dependency
 // queries against an in-memory KnowledgeGraph instead of re-parsing a .kg file.
+import { canParseExports } from "./knowledgeGraph.js";
 export function runGraphQuery(graph, query) {
     const nodes = new Map();
     for (const [id, n] of graph.nodes) {
@@ -99,9 +100,14 @@ export function runGraphQuery(graph, query) {
         const fileId = findFileId(qTarget);
         if (!fileId)
             return `File not found in graph: ${qTarget}`;
+        const fileNode = nodes.get(fileId);
         const symEdges = fromIndex.get("EXPORTS|" + fileId) || [];
-        if (symEdges.length === 0)
-            return `${resolvePath(fileId)} exports nothing (or is not a TypeScript file).`;
+        if (symEdges.length === 0) {
+            const ext = fileNode ? fileNode.kind : "";
+            if (canParseExports(ext))
+                return `${resolvePath(fileId)} exports nothing.`;
+            return `${resolvePath(fileId)} exports nothing (no symbol parser for .${ext || "?"} files).`;
+        }
         const syms = symEdges.map((e) => {
             const sym = nodes.get(e.to);
             return sym ? `${sym.name}:${sym.kind}` : "?";
@@ -119,26 +125,39 @@ export function runGraphQuery(graph, query) {
         const fileId = findFileId(qTarget);
         if (!fileId)
             return `File not found in graph: ${qTarget}`;
-        const symImports = fromIndex.get("IMPORTS_SYMBOL|" + fileId) || [];
-        const fileImports = fromIndex.get("IMPORTS|" + fileId) || [];
         const parts = [];
-        if (symImports.length > 0) {
-            parts.push("Symbol-level imports:");
-            for (const e of symImports) {
-                const sym = nodes.get(e.to);
-                const fpath = sym ? resolvePath(sym.parentId) : "?";
-                parts.push(`  ${sym?.name || "?"} from ${fpath}`);
+        for (const imp of graph.imports || []) {
+            if (imp.fromId !== fileId)
+                continue;
+            const src = imp.targetFileId ? resolvePath(imp.targetFileId) : imp.module;
+            const tag = imp.classification === "local" ? "" : ` [${imp.classification}]`;
+            if (imp.names.length === 0) {
+                parts.push(`  ${src}${tag}`);
             }
-        }
-        if (fileImports.length > 0) {
-            parts.push(`File-level imports (${fileImports.length}):`);
-            for (const e of fileImports) {
-                parts.push(`  ${resolvePath(e.to)}`);
+            else {
+                for (const name of imp.names) {
+                    parts.push(`  ${name.local} from ${src}${tag}`);
+                }
             }
         }
         if (parts.length === 0)
             return `${resolvePath(fileId)} imports nothing.`;
         return `${resolvePath(fileId)} imports:\n${parts.join("\n")}`;
+    }
+    if (qType === "unused_imports" || qType === "unused") {
+        const fileId = findFileId(qTarget);
+        if (!fileId)
+            return `File not found in graph: ${qTarget}`;
+        const unused = [];
+        for (const imp of graph.imports || []) {
+            if (imp.fromId !== fileId)
+                continue;
+            for (const name of imp.unused)
+                unused.push(`  ${name} (from ${imp.module})`);
+        }
+        if (unused.length === 0)
+            return `${resolvePath(fileId)} has no unused imports.`;
+        return `${resolvePath(fileId)} unused imports:\n${unused.join("\n")}`;
     }
     if (qType === "dependents") {
         const fileId = findFileId(qTarget);
@@ -162,5 +181,5 @@ export function runGraphQuery(graph, query) {
         const depList = [...allDeps].map((id) => resolvePath(id)).sort();
         return `${resolvePath(fileId)} is imported by:\n${depList.join("\n")}`;
     }
-    return `Unknown query type '${qType}'. Valid types: 'exports <file>', 'imports_of <file>', 'exporters_of <symbol>', 'dependents <file>', 'structure'.`;
+    return `Unknown query type '${qType}'. Valid types: 'structure', 'exports <file>', 'imports_of <file>', 'exporters_of <symbol>', 'dependents <file>', 'unused_imports <file>'.`;
 }

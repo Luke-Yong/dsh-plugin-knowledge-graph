@@ -25,23 +25,27 @@ export function apply(ctx) {
         name: 'read_graph',
         description: 'Query the codebase knowledge graph. The graph tracks every file, directory, exported symbol '
             + '(functions, classes, types, etc.), and their relationships (CONTAINS, EXPORTS, IMPORTS, IMPORTS_SYMBOL). '
+            + 'Symbols are parsed from TypeScript/JavaScript and Python (top-level def/class/module-level bindings). '
             + 'Use this for structural/dependency questions — it is faster than grepping or reading files. '
             + 'For file contents, use a read tool. For content search, use a grep/search tool. '
             + 'Query types:\n'
             + "- 'structure' — print the full directory tree. Use this FIRST for architecture/overview questions.\n"
             + "- 'exports <file>' — list all symbols exported by a file (functions, classes, consts, types, interfaces, enums).\n"
-            + "- 'imports_of <file>' — list all symbols imported by a file (with their source files).\n"
+            + "- 'imports_of <file>' — list all symbols imported by a file (with their source files; stdlib/third-party imports are tagged).\n"
             + "- 'exporters_of <symbol>' — find which files export a symbol with this name.\n"
-            + "- 'dependents <file>' — find which files import from this file.",
+            + "- 'dependents <file>' — find which files import from this file.\n"
+            + "- 'unused_imports <file>' — list imports that are never referenced in the file.",
         parameters: {
             query: {
                 type: 'string',
                 required: true,
-                description: "Query string in the format '<query_type> <target>'. Examples: 'exports src/index.ts', 'exporters_of buildKnowledgeGraph', 'imports_of src/query.ts'.",
+                description: "Query string in the format '<query_type> <target>'. Examples: 'exports src/index.ts', 'exporters_of buildKnowledgeGraph', 'imports_of src/query.ts', 'unused_imports app.py'.",
             },
             root: {
                 type: 'string',
-                description: 'Absolute workspace root to graph. Defaults to process.cwd() (the dsh invoking directory).',
+                description: 'Absolute workspace root to graph. Defaults to process.cwd() (the directory the dsh harness was launched from). '
+                    + 'This default may be a parent of several independent projects, so ALWAYS pass an explicit `root` '
+                    + 'pointing at the single workspace you are working in to avoid graphing sibling trees.',
             },
         },
         output: {
